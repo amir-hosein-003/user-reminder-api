@@ -1,98 +1,339 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# ⏰ User Reminder API
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+A backend service for scheduling SMS reminders. Create users, schedule a text message for a specific date and time, and the service delivers it automatically through an SMS provider. Clients connected over WebSocket are notified in real time when a message is sent.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+Built with **NestJS**, **PostgreSQL (TypeORM)**, **Socket.IO** and a cron-based scheduler.
 
-## Description
+---
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+## ✨ Features
 
-## Project setup
+- **User management** – create users and fetch them together with their scheduled messages
+- **Scheduled messages** – schedule an SMS for any future date and time
+- **Automatic delivery** – a background job checks for due messages every 10 seconds and sends them via SMS ([Melipayamak](https://www.melipayamak.com/))
+- **Safe, duplicate-free sending** – each message is atomically claimed before sending, so it can never be sent twice, even if several instances of the app are running
+- **Message lifecycle tracking** – every message has a status (`PENDING`, `PROCESSING`, `SENT`, `FAILED`, `CANCELLED`), a sent timestamp and a failure reason
+- **Cancellation** – pending messages can be cancelled before they are sent
+- **Real-time updates** – a Socket.IO gateway pushes a `messages:status-updated` event when a message is delivered
+- **Input validation** – global `ValidationPipe` with whitelisting; unknown fields are rejected
+- **Consistent error codes** – errors return a machine-readable `code` (e.g. `USER_NOT_FOUND`)
+- **Docker ready** – multi-stage Dockerfile producing a small production image
 
-```bash
-$ npm install
+---
+
+## 🛠️ Tech Stack
+
+| Technology                | Purpose                                         |
+| ------------------------- | ----------------------------------------------- |
+| **NestJS 11**             | Backend framework                               |
+| **TypeScript**            | Typed language                                  |
+| **PostgreSQL**            | Relational database                             |
+| **TypeORM**               | ORM, entities and query builder                 |
+| **@nestjs/schedule**      | Cron jobs for the delivery scheduler            |
+| **Socket.IO** (WebSocket) | Real-time message status events                 |
+| **Melipayamak**           | SMS provider                                    |
+| **class-validator**       | DTO validation                                  |
+| **Docker**                | Containerization (multi-stage build, Node 22)   |
+
+---
+
+## 🧠 How It Works
+
+```
+Client ──POST /messages──▶ API ──▶ PostgreSQL (status = PENDING)
+                                        ▲
+                                        │ every 10 seconds
+                                  Scheduler (cron)
+                                        │
+          1. find PENDING messages where scheduledAt <= now
+          2. atomically claim the message (PENDING → PROCESSING)
+          3. send SMS through the provider
+          4. mark as SENT (or FAILED with a reason)
+          5. emit "messages:status-updated" over WebSocket
 ```
 
-## Compile and run the project
+**Why the atomic claim matters:** the claim is a single conditional `UPDATE ... WHERE id = ? AND status = 'PENDING'`. Only one worker can change the row from `PENDING` to `PROCESSING`, so a message is never delivered twice, even when the scheduler runs on more than one instance.
 
-```bash
-# development
-$ npm run start
+**Message statuses**
 
-# watch mode
-$ npm run start:dev
+| Status       | Meaning                                         |
+| ------------ | ----------------------------------------------- |
+| `PENDING`    | Waiting for its scheduled time                  |
+| `PROCESSING` | Claimed by the scheduler and being sent         |
+| `SENT`       | Delivered to the SMS provider successfully      |
+| `FAILED`     | Sending failed (reason stored in `failureReason`) |
+| `CANCELLED`  | Cancelled by the user before sending            |
 
-# production mode
-$ npm run start:prod
+---
+
+## 📁 Project Structure
+
+```
+user-reminder-api/
+├── src/
+│   ├── users/                 # Users module (controller, service, entity, DTOs)
+│   ├── messages/              # Messages module
+│   │   ├── entities/          # Message entity and MessageStatus enum
+│   │   ├── dto/               # Create/Update DTOs
+│   │   ├── messages.service.ts    # Business logic and atomic claim/mark methods
+│   │   ├── messages.scheduler.ts  # Cron job that delivers due messages
+│   │   └── messages.gateway.ts    # Socket.IO gateway
+│   ├── sms/                   # SMS provider integration (Melipayamak)
+│   ├── database/              # Global TypeORM / PostgreSQL configuration
+│   ├── app.module.ts
+│   └── main.ts                # Bootstrap and global ValidationPipe
+├── test/                      # e2e tests
+├── Dockerfile                 # Multi-stage production build
+├── .env.example
+└── package.json
 ```
 
-## Run tests
+---
+
+## 🚀 Getting Started
+
+### Prerequisites
+
+- **Node.js** 22 (the version used in the Dockerfile)
+- **PostgreSQL** (local or hosted)
+- An **SMS panel account** on Melipayamak (username, password, sender number)
+
+### Installation
+
+1. **Clone the repository**
 
 ```bash
-# unit tests
-$ npm run test
-
-# e2e tests
-$ npm run test:e2e
-
-# test coverage
-$ npm run test:cov
+git clone https://github.com/amir-hosein-003/user-reminder-api.git
+cd user-reminder-api
 ```
 
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+2. **Install dependencies**
 
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+npm install
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+3. **Configure environment variables**
 
-## Resources
+Copy the example file and fill in your values:
 
-Check out a few resources that may come in handy when working with NestJS:
+```bash
+cp .env.example .env
+```
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+| Variable        | Description                                                              |
+| --------------- | ------------------------------------------------------------------------ |
+| `DATABASE_URL`  | PostgreSQL connection string, e.g. `postgresql://user:pass@localhost:5432/reminders` |
+| `DB_SYNC`       | Set to `true` to let TypeORM create/update tables automatically (**development only**) |
+| `SMS_USERNAME`  | SMS panel username                                                       |
+| `SMS_PASSWORD`  | SMS panel password                                                       |
+| `SMS_FROM`      | SMS panel sender number                                                  |
+| `PORT`          | Optional. Defaults to `3000`                                             |
 
-## Support
+> ⚠️ Keep `DB_SYNC=false` in production and use migrations instead.
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+4. **Run the application**
 
-## Stay in touch
+```bash
+# Development (watch mode)
+npm run start:dev
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+# Production
+npm run build
+npm run start:prod
+```
 
-## License
+The API is available at `http://localhost:3000`.
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+### 🐳 Run with Docker
+
+```bash
+docker build -t user-reminder-api .
+docker run -p 3000:3000 --env-file .env user-reminder-api
+```
+
+> `.env` files are excluded from the image by `.dockerignore`, so pass the variables at runtime. If PostgreSQL runs on your host machine, use `host.docker.internal` instead of `localhost` in `DATABASE_URL`.
+
+---
+
+## 📚 API Reference
+
+### Users
+
+| Method | Endpoint     | Description                                       |
+| ------ | ------------ | ------------------------------------------------- |
+| `POST` | `/users`     | Create a user                                     |
+| `GET`  | `/users`     | List all users with their messages                |
+| `GET`  | `/users/:id` | Get one user with their messages                  |
+
+**Create a user**
+
+```bash
+curl -X POST http://localhost:3000/users \
+  -H "Content-Type: application/json" \
+  -d '{
+    "firstName": "Ali",
+    "lastName": "Ahmadi",
+    "birthDate": "1998-05-20",
+    "phone": "09123456789",
+    "email": "ali@example.com"
+  }'
+```
+
+### Messages
+
+| Method   | Endpoint        | Description                                                            |
+| -------- | --------------- | ---------------------------------------------------------------------- |
+| `POST`   | `/messages`     | Schedule a new message                                                 |
+| `GET`    | `/messages`     | List all messages ordered by scheduled time (includes the user)        |
+| `GET`    | `/messages/:id` | List the messages of a user (`:id` is the **user ID**)                 |
+| `DELETE` | `/messages/:id` | Cancel a message (`:id` is the **message ID**, only while `PENDING`)   |
+
+**Schedule a message**
+
+```bash
+curl -X POST http://localhost:3000/messages \
+  -H "Content-Type: application/json" \
+  -d '{
+    "userId": "b3c2e6a0-1d4f-4c1a-9f7e-2a5d8c9e0f11",
+    "message": "Reminder: your appointment is tomorrow at 10:00",
+    "scheduledAt": "2030-01-15T09:00:00.000Z"
+  }'
+```
+
+Rules:
+
+- `userId` must be a valid UUID of an existing user
+- `message` must be 1–1000 characters
+- `scheduledAt` must be a valid ISO 8601 date **in the future**
+
+**Example response**
+
+```json
+{
+  "id": "0f6c1a52-8d0e-4b5a-9c58-6d2e4f1b7a33",
+  "message": "Reminder: your appointment is tomorrow at 10:00",
+  "scheduledAt": "2030-01-15T09:00:00.000Z",
+  "status": "PENDING",
+  "sentAt": null,
+  "failureReason": null,
+  "createdAt": "2030-01-14T12:00:00.000Z",
+  "updatedAt": "2030-01-14T12:00:00.000Z"
+}
+```
+
+---
+
+## 🔌 WebSocket Events
+
+The server exposes a Socket.IO gateway on the same port as the HTTP server.
+
+| Event                      | Direction        | Payload                                  | Description                             |
+| -------------------------- | ---------------- | ---------------------------------------- | --------------------------------------- |
+| `connection:success`       | server → client  | `{ message }`                            | Sent right after a client connects      |
+| `messages:status-updated`  | server → client  | `{ messageId, status }`                  | Sent when a message has been delivered  |
+
+**Client example**
+
+```js
+import { io } from 'socket.io-client';
+
+const socket = io('http://localhost:3000');
+
+socket.on('messages:status-updated', ({ messageId, status }) => {
+  console.log(`Message ${messageId} is now ${status}`);
+});
+```
+
+---
+
+## ❗ Error Format
+
+Errors return the standard NestJS response with a machine-readable `code`:
+
+```json
+{
+  "code": "USER_NOT_FOUND",
+  "statusCode": 404,
+  "message": "Not Found"
+}
+```
+
+| Code                         | HTTP | When                                                  |
+| ---------------------------- | ---- | ----------------------------------------------------- |
+| `USER_ALREADY_EXIST`         | 400  | A user with the same phone number already exists      |
+| `USER_NOT_FOUND`             | 404  | The user does not exist                               |
+| `INVALID_DATE`               | 400  | `scheduledAt` is invalid or not in the future         |
+| `MESSAGE_NOT_FOUND`          | 404  | The message does not exist                            |
+| `MESSAGE_CANNOT_BE_CANCELLED`| 400  | Only `PENDING` messages can be cancelled              |
+| `SMS_SERVICE_UNAVAILABLE`    | 503  | The SMS provider rejected the request or is unreachable |
+
+Validation errors (wrong types, unknown fields, etc.) return `400` with the list of problems.
+
+---
+
+## 🗄️ Data Model
+
+### User
+
+| Field       | Type                    | Notes            |
+| ----------- | ----------------------- | ---------------- |
+| `id`        | `uuid`                  | Primary key      |
+| `firstName` | `varchar(100)`          |                  |
+| `lastName`  | `varchar(100)`          |                  |
+| `birthDate` | `date`                  |                  |
+| `phone`     | `varchar(20)`           | Unique           |
+| `email`     | `varchar(254)`          | Unique           |
+| `createdAt` / `updatedAt` | `timestamptz` |                |
+
+### Message
+
+| Field           | Type           | Notes                                              |
+| --------------- | -------------- | -------------------------------------------------- |
+| `id`            | `uuid`         | Primary key                                        |
+| `user`          | relation       | Many-to-one to `User` (`RESTRICT` on delete)       |
+| `message`       | `text`         |                                                    |
+| `scheduledAt`   | `timestamptz`  | When the message should be sent                    |
+| `status`        | `enum`         | Defaults to `PENDING`                              |
+| `sentAt`        | `timestamptz`  | Nullable                                           |
+| `failureReason` | `text`         | Nullable                                           |
+| `createdAt` / `updatedAt` | `timestamptz` |                                          |
+
+A composite index on `(status, scheduledAt)` keeps the scheduler's "find due messages" query fast.
+
+---
+
+## 🧪 Running Tests
+
+```bash
+# Unit tests
+npm run test
+
+# E2E tests
+npm run test:e2e
+
+# Coverage
+npm run test:cov
+```
+
+---
+
+## 🚧 Roadmap
+
+- [ ] Update and delete endpoints for users
+- [ ] Authentication (JWT) and authorization for the API and WebSocket gateway
+- [ ] Emit a WebSocket event when a message fails, not only when it is sent
+- [ ] Send events only to the owner of a message (rooms) instead of broadcasting
+- [ ] Replace cron polling with delayed jobs using **BullMQ + Redis**, including automatic retries
+- [ ] Database migrations instead of `synchronize`
+- [ ] `docker-compose` setup with PostgreSQL
+- [ ] Swagger API documentation
+- [ ] Unit and e2e tests for the scheduler and services
+
+---
+
+## 👤 Author
+
+**Amir Hosein Kanani**
+
+- GitHub: [@amir-hosein-003](https://github.com/amir-hosein-003)
